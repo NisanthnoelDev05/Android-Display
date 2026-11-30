@@ -808,7 +808,7 @@ bool RenderVideoToSwapChain(AppState* s, const std::shared_ptr<const DecodedFram
     s->d2dCtx->SetTransform(scaleMat);
     D2D1_INTERPOLATION_MODE interp = (drawW == fw && drawH == fh)
         ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-        : D2D1_INTERPOLATION_MODE_LINEAR;
+        : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
     s->d2dCtx->DrawImage(s->d2dSrcBmp, interp);
     s->d2dCtx->SetTransform(D2D1::Matrix3x2F::Identity());
 
