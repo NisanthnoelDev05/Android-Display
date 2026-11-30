@@ -3,6 +3,7 @@
 #include "AdbClient.h"
 #include <windows.h>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,7 +19,7 @@ constexpr UINT WM_APP_CLIPBOARD_TEXT = WM_APP + 106;
 struct MirrorConfig {
     std::wstring serial;
     int maxSize = 0;        // 0 = native, 1080, 720
-    int bitrateMbps = 8;    // 4, 8, 16
+    int bitrateMbps = 16;
     int maxFps = 0;         // 0 = auto, 60, 30
     int lockOrient = 0;     // 0 = auto, 1 = portrait, 2 = landscape
     int videoSource = 0;    // 0=Display, 1=New Display (Desktop), 2=Simulate Secondary Displays, 3=Back Camera, 4=Front Camera
@@ -27,6 +28,7 @@ struct MirrorConfig {
     int customH = 0;
     int customDpi = 0;
     bool mirrorAudio = true;
+    bool useMiracastDisplay = false;
     bool turnScreenOff = false;
     bool stayAwake = false;
     bool showTouches = false;
@@ -53,7 +55,7 @@ public:
     H264Decoder() = default;
     ~H264Decoder();
 
-    bool Initialize();
+    bool Initialize(int width, int height);
     void Shutdown();
     bool DecodeFrame(const uint8_t* data, size_t size, uint64_t ptsUs, DecodedFrame& outFrame);
 
@@ -109,6 +111,8 @@ public:
 private:
     void RunStream();
     void UpdateFpsCounter();
+    void SendControlMessage(const uint8_t* message, size_t size);
+    void CloseControlSocket();
 
     HWND m_notifyHwnd = nullptr;
     AdbClient m_adb;

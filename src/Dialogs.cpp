@@ -689,7 +689,7 @@ struct SettingsDlgData {
     AppSettings* settings = nullptr;
     bool saved = false;
     int resIndex = 0;
-    int bitrateIndex = 1;
+    int bitrateIndex = 4;
     int vSrcIndex = 0;
     int aSrcIndex = 0;
     int fpsIndex = 0;
@@ -722,7 +722,7 @@ struct SettingsDlgData {
 };
 
 static const std::vector<std::wstring> kResItems     = { L"Native", L"1080p", L"720p" };
-static const std::vector<std::wstring> kBitrateItems = { L"2 Mbps", L"4 Mbps", L"8 Mbps", L"12 Mbps", L"16 Mbps", L"24 Mbps" };
+static const std::vector<std::wstring> kBitrateItems = { L"2 Mbps", L"4 Mbps", L"8 Mbps", L"12 Mbps", L"16 Mbps", L"24 Mbps", L"32 Mbps", L"40 Mbps" };
 static const std::vector<std::wstring> kVSrcItems    = { L"Display", L"New Display (Desktop)", L"Simulate Secondary Displays", L"Back Camera", L"Front Camera" };
 static const std::vector<std::wstring> kASrcItems    = { L"System Output", L"Microphone" };
 static const std::vector<std::wstring> kFpsItems     = { L"Auto", L"120 fps", L"90 fps", L"60 fps", L"45 fps", L"30 fps", L"24 fps" };
@@ -1254,7 +1254,7 @@ void LoadAppSettings(AppSettings& s) {
     s.stayAwake        = GetPrivateProfileIntW(sec, L"StayAwake", 0, ini.c_str()) != 0;
     s.showTouches      = GetPrivateProfileIntW(sec, L"ShowTouches", 0, ini.c_str()) != 0;
     s.resIndex         = std::clamp<int>(GetPrivateProfileIntW(sec, L"ResIndex", 0, ini.c_str()), 0, 2);
-    s.bitrateIndex     = std::clamp<int>(GetPrivateProfileIntW(sec, L"BitrateIndex", 2, ini.c_str()), 0, 5);
+    s.bitrateIndex     = std::clamp<int>(GetPrivateProfileIntW(sec, L"BitrateIndex", 4, ini.c_str()), 0, 7);
     s.videoSourceIndex = std::clamp<int>(GetPrivateProfileIntW(sec, L"VideoSource", 0, ini.c_str()), 0, 4);
     s.audioSourceIndex = std::clamp<int>(GetPrivateProfileIntW(sec, L"AudioSource", 0, ini.c_str()), 0, 1);
     s.maxFpsIndex      = std::clamp<int>(GetPrivateProfileIntW(sec, L"MaxFps", 0, ini.c_str()), 0, 6);

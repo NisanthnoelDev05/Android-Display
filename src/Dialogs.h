@@ -11,7 +11,7 @@ struct AppSettings {
     bool stayAwake = false;
     bool showTouches = false;
     int resIndex = 0;         // 0=Native, 1=1080p, 2=720p
-    int bitrateIndex = 2;     // 0=4 Mbps, 1=8 Mbps, 2=16 Mbps
+    int bitrateIndex = 4;     // Default to 16 Mbps for clearer text and UI.
     int videoSourceIndex = 0; // 0=Display, 1=New Display (Desktop), 2=Simulate Secondary Displays, 3=Back Camera, 4=Front Camera
     int audioSourceIndex = 0; // 0=System Output, 1=Microphone
     int maxFpsIndex = 0;      // 0=Auto, 1=60 fps, 2=30 fps

@@ -44,10 +44,12 @@ import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class Server {
     private static volatile boolean running = true;
     private static volatile boolean displayChanged = false;
+    private static final AtomicBoolean syncFrameRequested = new AtomicBoolean(false);
     private static int maxVideoSize = 0;
     private static int displayWidth = 1080;
     private static int displayHeight = 2400;
@@ -62,7 +64,7 @@ public final class Server {
     private static int customDpi = 0;
     private static int targetDisplayId = 0;
     private static int targetLayerStack = 0;
-    private static String videoSource = "display"; // display, new_display, sim_display, back_cam, front_cam
+    private static String videoSource = "display"; // display, new_display, sim_display, cameras, miracast_display
     private static int audioSourceCode = 8; // 8=REMOTE_SUBMIX, 1=MIC
     private static boolean optTurnScreenOff = false;
     private static boolean optStayAwake = false;
@@ -75,7 +77,7 @@ public final class Server {
 
     @SuppressWarnings("deprecation")
     public static void main(String[] args) {
-        int bitrate = 8_000_000;
+        int bitrate = 16_000_000;
         boolean enableAudio = true;
 
         for (String arg : args) {
@@ -106,6 +108,7 @@ public final class Server {
             } else if (arg.startsWith("customDpi=")) {
                 customDpi = Integer.parseInt(arg.substring(10));
             }
+
         }
 
         if (Looper.getMainLooper() == null) {
@@ -114,6 +117,9 @@ public final class Server {
 
         applyDeviceSettings();
         Runtime.getRuntime().addShutdownHook(new Thread(Server::restoreDeviceSettings, "adisp-shutdown"));
+        if ("miracast_display".equals(videoSource)) {
+            findMiracastDisplayId();
+        }
         queryDisplayInfo();
         nativeRefreshRate = refreshRate;
         if (maxFps > 0) {
@@ -278,6 +284,39 @@ public final class Server {
         }
     }
 
+    private static void findMiracastDisplayId() {
+        try {
+            Class<?> dmgClass = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object dmg = dmgClass.getMethod("getInstance").invoke(null);
+            Method getIds = dmgClass.getMethod("getDisplayIds");
+            Method getInfo = dmgClass.getMethod("getDisplayInfo", int.class);
+            for (int attempt = 0; attempt < 300; attempt++) {
+                int[] ids = (int[]) getIds.invoke(dmg);
+                if (ids != null) {
+                    for (int id : ids) {
+                        if (id == 0) continue;
+                        Object info = getInfo.invoke(dmg, id);
+                        if (info == null) continue;
+                        int type = info.getClass().getField("type").getInt(info);
+                        if (type == 3) {
+                            targetDisplayId = id;
+                            try {
+                                targetLayerStack = info.getClass().getField("layerStack").getInt(info);
+                            } catch (NoSuchFieldException ignored) {
+                                targetLayerStack = id;
+                            }
+                            return;
+                        }
+                    }
+                }
+                Thread.sleep(100);
+            }
+            throw new IllegalStateException("No Android Wi-Fi display was found for the Miracast session");
+        } catch (Exception e) {
+            throw new IllegalStateException("Unable to find the Android Miracast display ID", e);
+        }
+    }
+
     private static synchronized void restoreDeviceSettings() {
         if (settingsRestored) return;
         settingsRestored = true;
@@ -388,7 +427,8 @@ public final class Server {
     }
 
     private static boolean isMainDisplaySource() {
-        return "display".equals(videoSource) || "sim_display".equals(videoSource);
+        return "display".equals(videoSource) || "sim_display".equals(videoSource) ||
+               "miracast_display".equals(videoSource);
     }
 
     private static void computeVideoSize(int maxSize) {
@@ -460,7 +500,7 @@ public final class Server {
         if ("new_display".equals(videoSource)) {
             return createNewDesktopDisplay(surface);
         }
-        if (!"sim_display".equals(videoSource)) {
+        if (!"sim_display".equals(videoSource) && !"miracast_display".equals(videoSource)) {
             targetDisplayId = 0;
             targetLayerStack = 0;
         }
@@ -827,14 +867,25 @@ public final class Server {
                     }
                     MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", videoWidth, videoHeight);
                     fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-                    fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+                    codec = MediaCodec.createEncoderByType("video/avc");
+                    int effectiveBitrate = bitrate;
+                    try {
+                        Range<Integer> supportedBitrates = codec.getCodecInfo()
+                            .getCapabilitiesForType("video/avc")
+                            .getVideoCapabilities()
+                            .getBitrateRange();
+                        effectiveBitrate = Math.max(
+                            supportedBitrates.getLower(),
+                            Math.min(effectiveBitrate, supportedBitrates.getUpper()));
+                    } catch (IllegalArgumentException ignored) {}
+                    fmt.setInteger(MediaFormat.KEY_BIT_RATE, effectiveBitrate);
                     fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
                     fmt.setInteger(MediaFormat.KEY_FRAME_RATE, refreshRate);
                     fmt.setFloat(MediaFormat.KEY_OPERATING_RATE, (float) Math.max(120, refreshRate));
                     if (Build.VERSION.SDK_INT >= 29 && refreshRate < nativeRefreshRate) {
                         fmt.setFloat("max-fps-to-encoder", (float) refreshRate);
                     }
-                    fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10);
+                    fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
                     fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
                     fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
                     if (Build.VERSION.SDK_INT >= 26) {
@@ -849,7 +900,6 @@ public final class Server {
                         fmt.setInteger("low-latency", 1);
                     }
 
-                    codec = MediaCodec.createEncoderByType("video/avc");
                     codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     surface = codec.createInputSurface();
                     if ("back_cam".equals(videoSource) || "front_cam".equals(videoSource)) {
@@ -878,22 +928,33 @@ public final class Server {
 
                     MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                     while (running && !displayChanged) {
+                        if (syncFrameRequested.getAndSet(false)) {
+                            try {
+                                Bundle params = new Bundle();
+                                params.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                                codec.setParameters(params);
+                            } catch (IllegalStateException ignored) {}
+                        }
                         int outIdx = codec.dequeueOutputBuffer(info, 10_000);
                         if (outIdx >= 0) {
                             ByteBuffer buf = codec.getOutputBuffer(outIdx);
                             if (buf != null && info.size > 0) {
                                 int sz = info.size;
-                                if (pktBuf.length < 4 + sz) {
-                                    pktBuf = new byte[4 + sz];
+                                if (pktBuf.length < 8 + sz) {
+                                    pktBuf = new byte[8 + sz];
                                 }
                                 pktBuf[0] = (byte) ((sz >>> 24) & 0xFF);
                                 pktBuf[1] = (byte) ((sz >>> 16) & 0xFF);
                                 pktBuf[2] = (byte) ((sz >>> 8) & 0xFF);
                                 pktBuf[3] = (byte) (sz & 0xFF);
+                                pktBuf[4] = (byte) ((info.flags >>> 24) & 0xFF);
+                                pktBuf[5] = (byte) ((info.flags >>> 16) & 0xFF);
+                                pktBuf[6] = (byte) ((info.flags >>> 8) & 0xFF);
+                                pktBuf[7] = (byte) (info.flags & 0xFF);
                                 buf.position(info.offset);
                                 buf.limit(info.offset + sz);
-                                buf.get(pktBuf, 4, sz);
-                                rawOut.write(pktBuf, 0, 4 + sz);
+                                buf.get(pktBuf, 8, sz);
+                                rawOut.write(pktBuf, 0, 8 + sz);
                             }
                             codec.releaseOutputBuffer(outIdx, false);
                             if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -1275,6 +1336,9 @@ public final class Server {
                 } else if (type == 10) {
                     // CAMERA_FOCUS
                     applyZoomAndRepeat(true);
+                } else if (type == 11) {
+                    // REQUEST_VIDEO_SYNC_FRAME
+                    syncFrameRequested.set(true);
                 }
             }
         } catch (Throwable ignored) {

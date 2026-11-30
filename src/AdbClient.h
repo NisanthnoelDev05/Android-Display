@@ -43,6 +43,8 @@ public:
     AdbClient();
 
     bool IsReady() const;
+    bool StartServer(std::wstring& outMessage) const;
+    bool StopServer(std::wstring& outMessage) const;
     const std::wstring& GetServerJarPath() const { return m_serverJarPath; }
 
     AdbCommandResult RunCommand(const std::wstring& args, DWORD timeoutMs = 8000) const;

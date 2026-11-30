@@ -131,6 +131,52 @@ bool AdbClient::IsReady() const {
     return FileExists(m_adbPath);
 }
 
+bool AdbClient::StartServer(std::wstring& outMessage) const {
+    outMessage.clear();
+    if (!IsReady()) {
+        outMessage = L"Bundled ADB unavailable.";
+        return false;
+    }
+
+    AdbCommandResult result = RunCommand(L"start-server", 15000);
+    if (result.timedOut) {
+        outMessage = L"Timed out while starting the ADB server.";
+        return false;
+    }
+    if (result.exitCode == 0) {
+        return true;
+    }
+
+    outMessage = TrimWide(Utf8ToWide(result.stdoutBytes));
+    if (outMessage.empty()) {
+        outMessage = L"ADB server startup failed with exit code " + std::to_wstring(result.exitCode) + L".";
+    }
+    return false;
+}
+
+bool AdbClient::StopServer(std::wstring& outMessage) const {
+    outMessage.clear();
+    if (!IsReady()) {
+        outMessage = L"Bundled ADB unavailable.";
+        return false;
+    }
+
+    AdbCommandResult result = RunCommand(L"kill-server", 5000);
+    if (result.timedOut) {
+        outMessage = L"Timed out while stopping the ADB server.";
+        return false;
+    }
+    if (result.exitCode == 0) {
+        return true;
+    }
+
+    outMessage = TrimWide(Utf8ToWide(result.stdoutBytes));
+    if (outMessage.empty()) {
+        outMessage = L"ADB server shutdown failed with exit code " + std::to_wstring(result.exitCode) + L".";
+    }
+    return false;
+}
+
 AdbCommandResult AdbClient::RunCommand(const std::wstring& args, DWORD timeoutMs) const {
     AdbCommandResult res;
     if (!IsReady()) {
