@@ -75,3 +75,14 @@ Outputs `AndroidDisplay.exe` in the repository root.
 
 ### Rebuild Device Server (Optional)
 If you edit `server/src/com/androiddisplay/Server.java`, compile with `javac` (against `android.jar`) and package `classes.dex` into `server/android-display-server.jar` using `d8` before running `build.bat`.
+
+---
+
+## Recent Changes (v1.01.0.0)
+
+- **Smooth Mirrored UI & Text**: Restored `D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC` GPU scaling in `RenderVideoToSwapChain` to eliminate jagged/pixelated downscaled UI and text.
+- **Simulate Secondary Displays**: Added `Simulate Secondary Displays` to the Video Source dropdown with custom resolution and DPI support, targeting only the simulated overlay display and automatically restoring/clearing `overlay_display_devices` on stop or force close.
+- **Expanded FPS & Bitrate Modes**: Added `120 / 90 / 60 / 45 / 30 / 24 fps` and `2 / 4 / 8 / 12 / 16 / 24 Mbps` options with decoupled network receive/decode threading and non-blocking DXGI Flip-Discard presentation.
+- **Interactive Mouse & Keyboard**: Added `SOURCE_MOUSE` hover (`ACTION_HOVER_MOVE`) without clicking and expanded keyboard navigation keys (`Tab`, `Delete`, `Page Up`, `Page Down`, `End`).
+- **Immersive Mode Polish**: Eliminated layout flicker and fixed the titlebar `DrawTextExW` artifact when moving or resizing the immersive window.
+
