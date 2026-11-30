@@ -116,8 +116,7 @@ H264Decoder::~H264Decoder() {
     Shutdown();
 }
 
-bool H264Decoder::Initialize(int width, int height) {
-    if (width <= 0 || height <= 0) return false;
+bool H264Decoder::Initialize() {
     Shutdown();
     m_impl = new Impl();
 
@@ -161,7 +160,7 @@ bool H264Decoder::Initialize(int width, int height) {
     inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     inType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
     inType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, static_cast<UINT32>(width), static_cast<UINT32>(height));
+    MFSetAttributeSize(inType, MF_MT_FRAME_SIZE, 1280, 720);
 
     hr = m_impl->decoder->SetInputType(0, inType, 0);
     inType->Release();
@@ -491,7 +490,7 @@ bool PcmAudioPlayer::Initialize(int sampleRate, int channels) {
 
     // 200ms ring buffer with automatic sample rate & channel conversion for any Windows audio device
     DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    HRESULT hr = m_impl->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1000000, 0, &wfx, nullptr);
+    HRESULT hr = m_impl->client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000, 0, &wfx, nullptr);
     if (FAILED(hr)) {
         m_impl->client->Release();
         m_impl->device->Release();
@@ -607,7 +606,10 @@ void MirrorSession::Stop() {
     StopRecording();
     m_running.store(false);
 
-    CloseControlSocket();
+    if (m_ctrlSocket != ~uintptr_t(0)) {
+        closesocket(static_cast<SOCKET>(m_ctrlSocket));
+        m_ctrlSocket = ~uintptr_t(0);
+    }
     if (m_streamProcess) {
         if (WaitForSingleObject(m_streamProcess, 800) == WAIT_TIMEOUT) {
             TerminateProcess(m_streamProcess, 0);
@@ -665,7 +667,6 @@ void MirrorSession::RunStream() {
     const int ctrlPort  = 27192;
 
     auto cleanupSession = [&]() {
-        CloseControlSocket();
         m_adb.RemoveForward(m_cfg.serial, videoPort);
         m_adb.RemoveForward(m_cfg.serial, audioPort);
         m_adb.RemoveForward(m_cfg.serial, ctrlPort);
@@ -695,8 +696,7 @@ void MirrorSession::RunStream() {
     m_adb.ForwardTcp(m_cfg.serial, ctrlPort, L"localabstract:adisp_ctrl");
 
     const wchar_t* vSrcStr = L"display";
-    if (m_cfg.useMiracastDisplay) vSrcStr = L"miracast_display";
-    else if (m_cfg.videoSource == 1) vSrcStr = L"new_display";
+    if (m_cfg.videoSource == 1) vSrcStr = L"new_display";
     else if (m_cfg.videoSource == 2) vSrcStr = L"sim_display";
     else if (m_cfg.videoSource == 3) vSrcStr = L"back_cam";
     else if (m_cfg.videoSource == 4) vSrcStr = L"front_cam";
@@ -708,7 +708,10 @@ void MirrorSession::RunStream() {
     int passH = isCustomDisplay ? m_cfg.customH : 0;
     int passDpi = isCustomDisplay ? m_cfg.customDpi : 0;
 
-    const int effectiveMbps = std::clamp(m_cfg.bitrateMbps, 2, 40);
+    const bool isWireless = (m_cfg.serial.find(L':') != std::wstring::npos) ||
+                            (m_cfg.serial.find(L"_adb-tls-connect._tcp") != std::wstring::npos) ||
+                            (m_cfg.serial.find(L"_adb._tcp") != std::wstring::npos);
+    const int effectiveMbps = isWireless ? std::min(m_cfg.bitrateMbps, 12) : m_cfg.bitrateMbps;
 
     std::wstring serverArgs = L"-s " + m_cfg.serial +
         L" shell CLASSPATH=/data/local/tmp/android-display-server.jar app_process / com.androiddisplay.Server" +
@@ -736,9 +739,8 @@ void MirrorSession::RunStream() {
         std::string readyBuf;
         char chBuf[256];
         uint64_t waitStart = GetTickCount64();
-        const uint64_t startupTimeoutMs = m_cfg.useMiracastDisplay ? 35000 : 5000;
         bool isReady = false;
-        while (m_running.load() && (GetTickCount64() - waitStart < startupTimeoutMs)) {
+        while (m_running.load() && (GetTickCount64() - waitStart < 5000)) {
             DWORD avail = 0;
             if (PeekNamedPipe(m_streamPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
                 DWORD got = 0;
@@ -754,7 +756,7 @@ void MirrorSession::RunStream() {
             }
         }
         if (!isReady) {
-            std::wstring errLine = L"Timed out waiting for the Android Miracast display/server.";
+            std::wstring errLine = L"Server failed to start";
             if (!readyBuf.empty()) {
                 int wlen = MultiByteToWideChar(CP_UTF8, 0, readyBuf.data(), static_cast<int>(readyBuf.size()), nullptr, 0);
                 if (wlen > 0) {
@@ -811,21 +813,7 @@ void MirrorSession::RunStream() {
         return;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(m_ctrlMutex);
-        if (m_running.load()) {
-            m_ctrlSocket = static_cast<uintptr_t>(ctrlSock);
-        } else if (ctrlSock != INVALID_SOCKET) {
-            closesocket(ctrlSock);
-            ctrlSock = INVALID_SOCKET;
-        }
-    }
-    if (!m_running.load()) {
-        closesocket(videoSock);
-        if (audioSock != INVALID_SOCKET) closesocket(audioSock);
-        cleanupSession();
-        return;
-    }
+    m_ctrlSocket = static_cast<uintptr_t>(ctrlSock);
 
     // Read initial video dimensions (8 bytes)
     uint8_t dimHdr[8];
@@ -962,16 +950,7 @@ void MirrorSession::RunStream() {
     }
 
     H264Decoder decoder;
-    if (!decoder.Initialize(initW, initH)) {
-        {
-            std::lock_guard<std::mutex> lock(m_statsMutex);
-            m_stats.statusText = L"Could not initialize the H.264 decoder for the stream resolution";
-        }
-        closesocket(videoSock);
-        if (audioSock != INVALID_SOCKET) closesocket(audioSock);
-        cleanupSession();
-        return;
-    }
+    decoder.Initialize();
 
     std::shared_ptr<DecodedFrame> framePool[3] = {
         std::make_shared<DecodedFrame>(),
@@ -1017,66 +996,24 @@ void MirrorSession::RunStream() {
         }
     };
 
-    struct EncodedVideoPacket {
-        uint32_t flags = 0;
-        std::vector<uint8_t> data;
-    };
-
-    constexpr uint32_t kCodecConfigFlag = 2;
-    constexpr uint32_t kKeyFrameFlag = 1;
-    constexpr size_t kMaxQueuedVideoPackets = 3;
     std::mutex pktQueueMutex;
     std::condition_variable pktQueueCv;
-    std::deque<EncodedVideoPacket> pktQueue;
-    std::vector<uint8_t> cachedCodecConfig;
+    std::deque<std::vector<uint8_t>> pktQueue;
     bool recvDone = false;
-    bool waitingForKeyFrame = false;
 
     std::thread videoRecvThread([&]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        uint8_t packetHdr[8];
-        while (m_running.load() && RecvExact(videoSock, packetHdr, sizeof(packetHdr))) {
-            uint32_t sz = ReadBE32(packetHdr);
-            uint32_t flags = ReadBE32(packetHdr + 4);
+        uint8_t lenBuf[4];
+        while (m_running.load() && RecvExact(videoSock, lenBuf, 4)) {
+            uint32_t sz = ReadBE32(lenBuf);
             if (sz == 0 || sz > 16 * 1024 * 1024) break;
-            EncodedVideoPacket packet;
-            packet.flags = flags;
-            packet.data.resize(sz);
-            if (!RecvExact(videoSock, packet.data.data(), sz)) break;
-            bool requestKeyFrame = false;
-            bool queued = false;
+            std::vector<uint8_t> buf(sz);
+            if (!RecvExact(videoSock, buf.data(), sz)) break;
             {
                 std::lock_guard<std::mutex> qlock(pktQueueMutex);
-                if ((flags & kCodecConfigFlag) != 0) {
-                    cachedCodecConfig = packet.data;
-                }
-                if (pktQueue.size() >= kMaxQueuedVideoPackets) {
-                    pktQueue.clear();
-                    waitingForKeyFrame = true;
-                    requestKeyFrame = true;
-                    if (!cachedCodecConfig.empty() && (flags & kCodecConfigFlag) == 0) {
-                        EncodedVideoPacket configPacket;
-                        configPacket.flags = kCodecConfigFlag;
-                        configPacket.data = cachedCodecConfig;
-                        pktQueue.push_back(std::move(configPacket));
-                    }
-                }
-                if (!waitingForKeyFrame ||
-                    (flags & (kCodecConfigFlag | kKeyFrameFlag)) != 0) {
-                    if ((flags & kKeyFrameFlag) != 0) {
-                        waitingForKeyFrame = false;
-                    }
-                    pktQueue.push_back(std::move(packet));
-                    queued = true;
-                }
+                pktQueue.push_back(std::move(buf));
             }
-            if (requestKeyFrame) {
-                const uint8_t request[] = { 11 };
-                SendControlMessage(request, sizeof(request));
-            }
-            if (queued) {
-                pktQueueCv.notify_one();
-            }
+            pktQueueCv.notify_one();
         }
         {
             std::lock_guard<std::mutex> qlock(pktQueueMutex);
@@ -1096,15 +1033,12 @@ void MirrorSession::RunStream() {
             std::unique_lock<std::mutex> qlock(pktQueueMutex);
             pktQueueCv.wait(qlock, [&]() { return !pktQueue.empty() || recvDone || !m_running.load(); });
             if (pktQueue.empty()) break;
-            EncodedVideoPacket packet = std::move(pktQueue.front());
+            pktBuf = std::move(pktQueue.front());
             pktQueue.pop_front();
-            if ((packet.flags & kCodecConfigFlag) != 0) {
-                spsPpsBuf = std::move(packet.data);
-                continue;
-            }
-            pktBuf = std::move(packet.data);
         }
         size_t sz = pktBuf.size();
+
+        // Check if this packet is codec config (SPS/PPS without IDR slice)
         if (sz < 128) {
             size_t off = (sz >= 4 && pktBuf[2] == 0x00) ? 4 : 3;
             if (off < sz) {
@@ -1181,68 +1115,52 @@ void MirrorSession::RunStream() {
     cleanupSession();
 }
 
-void MirrorSession::SendControlMessage(const uint8_t* message, size_t size) {
-    if (!message || size == 0) return;
-    std::lock_guard<std::mutex> lock(m_ctrlMutex);
-    if (m_ctrlSocket == ~uintptr_t(0)) return;
-
-    size_t sent = 0;
-    while (sent < size) {
-        int result = send(
-            static_cast<SOCKET>(m_ctrlSocket),
-            reinterpret_cast<const char*>(message + sent),
-            static_cast<int>(size - sent),
-            0
-        );
-        if (result <= 0) return;
-        sent += static_cast<size_t>(result);
-    }
-}
-
-void MirrorSession::CloseControlSocket() {
-    std::lock_guard<std::mutex> lock(m_ctrlMutex);
-    if (m_ctrlSocket == ~uintptr_t(0)) return;
-    closesocket(static_cast<SOCKET>(m_ctrlSocket));
-    m_ctrlSocket = ~uintptr_t(0);
-}
-
 void MirrorSession::SendTouch(int action, int x, int y, int screenW, int screenH) {
     if (!m_running.load() || screenW <= 0 || screenH <= 0) return;
 
-    uint8_t msg[10];
-    msg[0] = 1; // TOUCH
-    msg[1] = static_cast<uint8_t>(action);
-    WriteBE16(msg + 2, static_cast<uint16_t>(x));
-    WriteBE16(msg + 4, static_cast<uint16_t>(y));
-    WriteBE16(msg + 6, static_cast<uint16_t>(screenW));
-    WriteBE16(msg + 8, static_cast<uint16_t>(screenH));
-    SendControlMessage(msg, sizeof(msg));
+    if (m_ctrlSocket != ~uintptr_t(0)) {
+        uint8_t msg[10];
+        msg[0] = 1; // TOUCH
+        msg[1] = static_cast<uint8_t>(action);
+        WriteBE16(msg + 2, static_cast<uint16_t>(x));
+        WriteBE16(msg + 4, static_cast<uint16_t>(y));
+        WriteBE16(msg + 6, static_cast<uint16_t>(screenW));
+        WriteBE16(msg + 8, static_cast<uint16_t>(screenH));
+        std::lock_guard<std::mutex> lock(m_ctrlMutex);
+        send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg), sizeof(msg), 0);
+    }
 }
 
 void MirrorSession::SendKey(int androidKeyCode) {
     if (!m_running.load()) return;
 
-    uint8_t msg[5];
-    msg[0] = 2; // KEY
-    WriteBE32(msg + 1, static_cast<uint32_t>(androidKeyCode));
-    SendControlMessage(msg, sizeof(msg));
+    if (m_ctrlSocket != ~uintptr_t(0)) {
+        uint8_t msg[5];
+        msg[0] = 2; // KEY
+        WriteBE32(msg + 1, static_cast<uint32_t>(androidKeyCode));
+        std::lock_guard<std::mutex> lock(m_ctrlMutex);
+        send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg), sizeof(msg), 0);
+    }
 }
 
 void MirrorSession::SendScroll(int x, int y, int screenW, int screenH, int vScroll) {
     if (!m_running.load() || screenW <= 0 || screenH <= 0 || vScroll == 0) return;
 
-    uint8_t msg[10];
-    msg[0] = 3; // SCROLL
-    WriteBE16(msg + 1, static_cast<uint16_t>(x));
-    WriteBE16(msg + 3, static_cast<uint16_t>(y));
-    WriteBE16(msg + 5, static_cast<uint16_t>(screenW));
-    WriteBE16(msg + 7, static_cast<uint16_t>(screenH));
-    msg[9] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(vScroll, -127, 127)));
-    SendControlMessage(msg, sizeof(msg));
+    if (m_ctrlSocket != ~uintptr_t(0)) {
+        uint8_t msg[10];
+        msg[0] = 3; // SCROLL
+        WriteBE16(msg + 1, static_cast<uint16_t>(x));
+        WriteBE16(msg + 3, static_cast<uint16_t>(y));
+        WriteBE16(msg + 5, static_cast<uint16_t>(screenW));
+        WriteBE16(msg + 7, static_cast<uint16_t>(screenH));
+        msg[9] = static_cast<uint8_t>(static_cast<int8_t>(std::clamp(vScroll, -127, 127)));
+        std::lock_guard<std::mutex> lock(m_ctrlMutex);
+        send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg), sizeof(msg), 0);
+    }
 }
 
 void MirrorSession::SendText(const std::wstring& text) {
-    if (!m_running.load() || text.empty()) return;
+    if (!m_running.load() || text.empty() || m_ctrlSocket == ~uintptr_t(0)) return;
 
     int utf8Len = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     if (utf8Len <= 0 || utf8Len > 1024) return;
@@ -1253,11 +1171,12 @@ void MirrorSession::SendText(const std::wstring& text) {
     WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
         reinterpret_cast<char*>(msg.data() + 3), utf8Len, nullptr, nullptr);
 
-    SendControlMessage(msg.data(), msg.size());
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg.data()), static_cast<int>(msg.size()), 0);
 }
 
 void MirrorSession::SendClipboard(const std::wstring& text, bool paste) {
-    if (!m_running.load()) return;
+    if (!m_running.load() || m_ctrlSocket == ~uintptr_t(0)) return;
     int utf8Len = text.empty() ? 0 : WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     if (utf8Len < 0 || utf8Len > 60000) return;
 
@@ -1270,40 +1189,46 @@ void MirrorSession::SendClipboard(const std::wstring& text, bool paste) {
             reinterpret_cast<char*>(msg.data() + 4), utf8Len, nullptr, nullptr);
     }
 
-    SendControlMessage(msg.data(), msg.size());
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg.data()), static_cast<int>(msg.size()), 0);
 }
 
 void MirrorSession::SetScreenPower(bool on) {
-    if (!m_running.load()) return;
+    if (!m_running.load() || m_ctrlSocket == ~uintptr_t(0)) return;
     uint8_t msg[2] = { 6, static_cast<uint8_t>(on ? 1 : 0) };
-    SendControlMessage(msg, sizeof(msg));
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg), sizeof(msg), 0);
 }
 
 void MirrorSession::ExpandNotifications(bool expand) {
-    if (!m_running.load()) return;
+    if (!m_running.load() || m_ctrlSocket == ~uintptr_t(0)) return;
     uint8_t msg[2] = { 7, static_cast<uint8_t>(expand ? 1 : 0) };
-    SendControlMessage(msg, sizeof(msg));
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg), sizeof(msg), 0);
 }
 
 void MirrorSession::RotateDevice() {
-    if (!m_running.load()) return;
+    if (!m_running.load() || m_ctrlSocket == ~uintptr_t(0)) return;
     uint8_t msg[1] = { 8 };
-    SendControlMessage(msg, sizeof(msg));
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg), sizeof(msg), 0);
 }
 
 void MirrorSession::SetCameraZoom(float zoomRatio) {
-    if (!m_running.load()) return;
+    if (!m_running.load() || m_ctrlSocket == ~uintptr_t(0)) return;
     int pct = std::clamp<int>(static_cast<int>(zoomRatio * 100.0f + 0.5f), 100, 800);
     uint8_t msg[3];
     msg[0] = 9;
     WriteBE16(msg + 1, static_cast<uint16_t>(pct));
-    SendControlMessage(msg, sizeof(msg));
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg), sizeof(msg), 0);
 }
 
 void MirrorSession::TriggerCameraFocus() {
-    if (!m_running.load()) return;
+    if (!m_running.load() || m_ctrlSocket == ~uintptr_t(0)) return;
     uint8_t msg[1] = { 10 };
-    SendControlMessage(msg, sizeof(msg));
+    std::lock_guard<std::mutex> lock(m_ctrlMutex);
+    send(static_cast<SOCKET>(m_ctrlSocket), reinterpret_cast<const char*>(msg), sizeof(msg), 0);
 }
 
 bool MirrorSession::StartRecording(const std::wstring& mp4Path) {

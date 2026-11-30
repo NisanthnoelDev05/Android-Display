@@ -21,7 +21,6 @@
 #include "Theme.h"
 #include "AdbClient.h"
 #include "MediaPipeline.h"
-#include "MiracastReceiver.h"
 #include "Dialogs.h"
 #include "ResourceIds.h"
 
@@ -70,8 +69,7 @@ enum ControlId {
     IDC_BTN_SCREENSHOT = 1013,
     IDC_BTN_RECORD     = 1014,
     IDC_BTN_CAPTURE    = 1015,
-    IDC_BTN_FOCUS      = 1016,
-    IDC_BTN_MIRACAST   = 1017
+    IDC_BTN_FOCUS      = 1016
 };
 
 struct AppState {
@@ -88,9 +86,6 @@ struct AppState {
     AdbClient adb;
     AppSettings settings;
     MirrorSession session;
-    NativeMiracastReceiver miracastReceiver;
-    bool miracastConnected = false;
-    bool miracastStreamActive = false;
     std::atomic<bool> isRefreshingDevices{ false };
 
     std::vector<AdbDevice> devices;
@@ -158,10 +153,6 @@ struct AppState {
     std::unordered_map<int, HWND> buttons;
     std::unordered_map<int, bool> btnHovered;
 };
-
-bool IsCameraMode(const AppState* s) {
-    return s && !s->miracastStreamActive && IsCameraVideoSource(s->settings.videoSourceIndex);
-}
 
 LRESULT CALLBACK FluentBtnSubclass(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     auto* state = reinterpret_cast<AppState*>(dwRefData);
@@ -244,22 +235,12 @@ void SyncDeviceCombo(AppState* s) {
     InvalidateRect(s->hwndDeviceDrop, nullptr, FALSE);
 }
 
-void TriggerAsyncDeviceRefresh(AppState* s, bool startAdbServer = false) {
+void TriggerAsyncDeviceRefresh(AppState* s) {
     if (s->isRefreshingDevices.exchange(true)) return;
     HWND hwnd = s->hwndMain;
     AdbClient adbCopy = s->adb;
 
-    std::thread([hwnd, adbCopy, startAdbServer]() {
-        if (startAdbServer) {
-            std::wstring error;
-            if (!adbCopy.StartServer(error)) {
-                auto* status = new std::wstring(L"ADB startup failed: " + error);
-                if (!PostMessageW(hwnd, WM_APP_STATUS_MSG, 0, reinterpret_cast<LPARAM>(status))) {
-                    delete status;
-                }
-            }
-        }
-
+    std::thread([hwnd, adbCopy]() {
         auto devs = adbCopy.ListDevices();
         for (auto& d : devs) {
             if (d.IsOnline()) {
@@ -571,13 +552,12 @@ void LayoutControls(HWND hwnd, AppState* s) {
         }
     };
 
-    // Top bar: Left group (Combo, Refresh, Wi-Fi, Cast), Right group (Settings, Start/Stop)
+    // Top bar: Left group (Combo, Refresh, Wi-Fi), Right group (Settings, Start/Stop)
     if (!imm) {
         int startW    = ScaleDpi(88, dpi);
         int settingsW = ScaleDpi(80, dpi);
         int refreshW  = ScaleDpi(74, dpi);
         int wifiW     = ScaleDpi(68, dpi);
-        int miracastW = ScaleDpi(74, dpi);
 
         int rightX = w - pad - startW;
         deferCtrl(s->buttons[IDC_BTN_START_STOP], rightX, topY, startW, ctrlH, true, true);
@@ -585,7 +565,7 @@ void LayoutControls(HWND hwnd, AppState* s) {
         deferCtrl(s->buttons[IDC_BTN_SETTINGS], rightX, topY, settingsW, ctrlH, true, true);
 
         int maxComboW = ScaleDpi(260, dpi);
-        int availLeft = rightX - pad - gap - refreshW - gap - wifiW - gap - miracastW - gap;
+        int availLeft = rightX - pad - gap - refreshW - gap - wifiW - gap;
         int comboW = std::max(ScaleDpi(130, dpi), std::min(maxComboW, availLeft));
 
         deferCtrl(s->hwndDeviceDrop, pad, topY, comboW, ctrlH, true, true);
@@ -594,19 +574,16 @@ void LayoutControls(HWND hwnd, AppState* s) {
         deferCtrl(s->buttons[IDC_BTN_REFRESH], x, topY, refreshW, ctrlH, true, true);
         x += refreshW + gap;
         deferCtrl(s->buttons[IDC_BTN_WIFI], x, topY, wifiW, ctrlH, true, true);
-        x += wifiW + gap;
-        deferCtrl(s->buttons[IDC_BTN_MIRACAST], x, topY, miracastW, ctrlH, true, true);
     } else {
         deferCtrl(s->hwndDeviceDrop, 0, 0, 0, 0, false, false);
         deferCtrl(s->buttons[IDC_BTN_REFRESH], 0, 0, 0, 0, false, false);
         deferCtrl(s->buttons[IDC_BTN_WIFI], 0, 0, 0, 0, false, false);
-        deferCtrl(s->buttons[IDC_BTN_MIRACAST], 0, 0, 0, 0, false, false);
         deferCtrl(s->buttons[IDC_BTN_SETTINGS], 0, 0, 0, 0, false, false);
         deferCtrl(s->buttons[IDC_BTN_START_STOP], 0, 0, 0, 0, false, false);
     }
 
     // Bottom bar (only visible while mirroring and not immersive)
-    bool isCam = IsCameraMode(s);
+    bool isCam = IsCameraVideoSource(s->settings.videoSourceIndex);
     struct NavBtn { int id; int wDip; };
     NavBtn navBtns[] = {
         { IDC_BTN_NAV_BACK, 58 },
@@ -671,11 +648,9 @@ void UpdateButtonStates(AppState* s) {
                       s->devices[s->selectedDeviceIdx].IsOnline());
 
     SetWindowTextW(s->buttons[IDC_BTN_START_STOP], mirroring ? L"Stop" : L"Start");
-    SetWindowTextW(s->buttons[IDC_BTN_MIRACAST], s->miracastReceiver.IsRunning() ? L"Stop Cast" : L"Cast");
     EnableWindow(s->buttons[IDC_BTN_START_STOP], (mirroring || hasOnline) ? TRUE : FALSE);
     EnableWindow(s->buttons[IDC_BTN_WIFI], (!mirroring && s->adb.IsReady()) ? TRUE : FALSE);
     EnableWindow(s->buttons[IDC_BTN_REFRESH], (!mirroring && s->adb.IsReady()) ? TRUE : FALSE);
-    EnableWindow(s->buttons[IDC_BTN_MIRACAST], TRUE);
     EnableWindow(s->buttons[IDC_BTN_SETTINGS], !mirroring ? TRUE : FALSE);
     if (s->hwndDeviceDrop) {
         EnableWindow(s->hwndDeviceDrop, (!mirroring && !s->devices.empty()) ? TRUE : FALSE);
@@ -833,7 +808,7 @@ bool RenderVideoToSwapChain(AppState* s, const std::shared_ptr<const DecodedFram
     s->d2dCtx->SetTransform(scaleMat);
     D2D1_INTERPOLATION_MODE interp = (drawW == fw && drawH == fh)
         ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-        : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+        : D2D1_INTERPOLATION_MODE_LINEAR;
     s->d2dCtx->DrawImage(s->d2dSrcBmp, interp);
     s->d2dCtx->SetTransform(D2D1::Matrix3x2F::Identity());
 
@@ -1054,7 +1029,7 @@ void PaintMainWindow(HWND hwnd, HDC hdc, AppState* s) {
             info = buf;
         }
         if (!info.empty()) {
-            bool isCam = IsCameraMode(s);
+            bool isCam = IsCameraVideoSource(s->settings.videoSourceIndex);
             SelectObject(hdcMem, s->hFontSmall);
             SetTextColor(hdcMem, pal.textSecondary);
             RECT rcInfo = isCam
@@ -1063,7 +1038,7 @@ void PaintMainWindow(HWND hwnd, HDC hdc, AppState* s) {
             DrawTextW(hdcMem, info.c_str(), -1, &rcInfo, (isCam ? DT_LEFT : DT_RIGHT) | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
-        if (IsCameraMode(s) &&
+        if (IsCameraVideoSource(s->settings.videoSourceIndex) &&
             (s->rcZoomSlider.right > s->rcZoomSlider.left)) {
             const RECT& zr = s->rcZoomSlider;
             int labelW = ScaleDpi(34, dpi);
@@ -1109,7 +1084,7 @@ void PaintMainWindow(HWND hwnd, HDC hdc, AppState* s) {
 
 bool MapPointToDevice(const AppState* s, int clientX, int clientY, int& outX, int& outY, int& outW, int& outH) {
     if (!s->session.IsRunning() || !s->currentFrame) return false;
-    if (IsCameraMode(s)) return false; // Camera mode: do not forward pointer to screen
+    if (IsCameraVideoSource(s->settings.videoSourceIndex)) return false; // Camera mode: do not forward pointer to screen
     const RECT& vf = s->rcVideoFrame;
     int vw = vf.right - vf.left;
     int vh = vf.bottom - vf.top;
@@ -1126,7 +1101,6 @@ bool MapPointToDevice(const AppState* s, int clientX, int clientY, int& outX, in
 void HandleStartStop(AppState* s) {
     if (s->session.IsRunning()) {
         s->session.Stop();
-        s->miracastStreamActive = false;
         s->currentFrame.reset();
         s->transientStatus.clear();
         LayoutControls(s->hwndMain, s);
@@ -1150,14 +1124,13 @@ void HandleStartStop(AppState* s) {
     s->screenPowerOn = !s->settings.turnScreenOff;
 
     const int resMap[3] = { 0, 1080, 720 };
-    const int brMap[8]  = { 2, 4, 8, 12, 16, 24, 32, 40 };
+    const int brMap[6]  = { 2, 4, 8, 12, 16, 24 };
     const int fpsMap[7] = { 0, 120, 90, 60, 45, 30, 24 };
     cfg.maxSize = resMap[std::clamp(s->settings.resIndex, 0, 2)];
-    cfg.bitrateMbps = brMap[std::clamp(s->settings.bitrateIndex, 0, 7)];
+    cfg.bitrateMbps = brMap[std::clamp(s->settings.bitrateIndex, 0, 5)];
     cfg.maxFps = fpsMap[std::clamp(s->settings.maxFpsIndex, 0, 6)];
     cfg.lockOrient = s->settings.lockOrientIndex;
-    cfg.useMiracastDisplay = s->miracastConnected;
-    cfg.videoSource = cfg.useMiracastDisplay ? 0 : s->settings.videoSourceIndex;
+    cfg.videoSource = s->settings.videoSourceIndex;
     cfg.audioSource = s->settings.audioSourceIndex;
 
     if (!s->settings.customRes.empty()) {
@@ -1174,7 +1147,6 @@ void HandleStartStop(AppState* s) {
     s->currentFrame.reset();
     s->transientStatus.clear();
     s->camZoom = 1.0f;
-    s->miracastStreamActive = cfg.useMiracastDisplay;
     s->session.Start(s->hwndMain, s->adb, cfg);
     LayoutControls(s->hwndMain, s);
     UpdateButtonStates(s);
@@ -1289,7 +1261,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         BtnDef defs[] = {
             { IDC_BTN_REFRESH,     L"Refresh" },
             { IDC_BTN_WIFI,        L"Wi-Fi" },
-            { IDC_BTN_MIRACAST,    L"Cast" },
             { IDC_BTN_SETTINGS,    L"Settings" },
             { IDC_BTN_START_STOP,  L"Start" },
             { IDC_BTN_NAV_BACK,    L"Back" },
@@ -1362,7 +1333,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         SyncDeviceCombo(s);
         LayoutControls(hwnd, s);
         UpdateButtonStates(s);
-        TriggerAsyncDeviceRefresh(s, true);
+        TriggerAsyncDeviceRefresh(s);
         SetTimer(hwnd, TIMER_REFRESH_DEVS, 3000, nullptr);
         return 0;
     }
@@ -1470,7 +1441,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
                         s->lastTelAudio = st.audioActive;
                         s->lastTelStatus = s->transientStatus;
                         UINT dpi = GetWindowDpi(hwnd);
-                        bool isCam = IsCameraMode(s);
+                        bool isCam = IsCameraVideoSource(s->settings.videoSourceIndex);
                         RECT rcTelemetry = isCam
                             ? RECT{ s->rcBottomBar.left + ScaleDpi(16, dpi), s->rcBottomBar.top, s->rcBottomBar.right - ScaleDpi(180, dpi), s->rcBottomBar.bottom }
                             : RECT{ s->rcBottomBar.left + ScaleDpi(460, dpi), s->rcBottomBar.top, s->rcBottomBar.right, s->rcBottomBar.bottom };
@@ -1487,56 +1458,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 
     case WM_APP_MIRROR_STOPPED:
         if (s) {
-            s->miracastStreamActive = false;
             StreamStats st = s->session.GetStats();
             if (!st.statusText.empty() && st.statusText != L"Mirroring" && st.statusText != L"Connecting...") {
                 s->transientStatus = st.statusText;
             }
             s->currentFrame.reset();
             LayoutControls(hwnd, s);
-            UpdateButtonStates(s);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
-
-    case WM_APP_MIRACAST_STATUS: {
-        auto* msg = reinterpret_cast<std::wstring*>(lParam);
-        if (s && msg) {
-            s->transientStatus = *msg;
-            UpdateButtonStates(s);
-            InvalidateRect(hwnd, &s->rcBottomBar, FALSE);
-        }
-        delete msg;
-        return 0;
-    }
-
-    case WM_APP_MIRACAST_CONNECTED:
-        if (s && s->miracastReceiver.IsRunning()) {
-            s->miracastConnected = true;
-            s->transientStatus = L"Miracast connected. Finding the Android Wi-Fi display...";
-            if (s->selectedDeviceIdx < 0 ||
-                s->selectedDeviceIdx >= static_cast<int>(s->devices.size()) ||
-                !s->devices[s->selectedDeviceIdx].IsOnline()) {
-                TriggerAsyncDeviceRefresh(s);
-                s->transientStatus = L"Miracast connected. Connect this phone with ADB to mirror its Wi-Fi display.";
-            } else {
-                if (s->session.IsRunning()) s->session.Stop();
-                s->miracastStreamActive = false;
-                HandleStartStop(s);
-            }
-            UpdateButtonStates(s);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
-
-    case WM_APP_MIRACAST_DISCONNECTED:
-        if (s) {
-            s->miracastConnected = false;
-            if (s->miracastStreamActive && s->session.IsRunning()) {
-                HandleStartStop(s);
-            } else {
-                s->transientStatus = L"Miracast disconnected.";
-            }
             UpdateButtonStates(s);
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -1599,7 +1526,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             return TRUE;
         }
 
-        HFONT font = (id >= IDC_BTN_NAV_BACK && id <= IDC_BTN_FOCUS) ? s->hFontSmall : s->hFontBody;
+        HFONT font = (id >= IDC_BTN_NAV_BACK) ? s->hFontSmall : s->hFontBody;
 
         RenderFluentButton(
             pDIS->hDC, pDIS->rcItem, text, font, s->pal,
@@ -1655,22 +1582,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             if (ShowWirelessAdbDialog(hwnd, s->isDarkMode, s->adb)) {
                 TriggerAsyncDeviceRefresh(s);
             }
-            break;
-        case IDC_BTN_MIRACAST:
-            if (s->miracastReceiver.IsRunning()) {
-                s->miracastReceiver.Stop();
-                s->miracastConnected = false;
-                if (s->miracastStreamActive && s->session.IsRunning()) {
-                    HandleStartStop(s);
-                }
-                s->transientStatus = L"Miracast receiver stopped.";
-            } else if (s->miracastReceiver.Start(hwnd)) {
-                s->transientStatus = L"Starting Miracast receiver...";
-            } else {
-                s->transientStatus = L"Could not start the Miracast receiver.";
-            }
-            UpdateButtonStates(s);
-            InvalidateRect(hwnd, nullptr, FALSE);
             break;
         case IDC_BTN_SETTINGS:
             if (ShowSettingsDialog(hwnd, s->isDarkMode, s->settings)) {
@@ -1780,7 +1691,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_RBUTTONUP: {
-        if (s && s->session.IsRunning() && !IsCameraMode(s)) {
+        if (s && s->session.IsRunning() && !IsCameraVideoSource(s->settings.videoSourceIndex)) {
             int dx = 0, dy = 0, dw = 0, dh = 0;
             if (MapPointToDevice(s, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), dx, dy, dw, dh)) {
                 s->session.SendKey(AKEYCODE_BACK);
@@ -1791,7 +1702,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_MBUTTONUP: {
-        if (s && s->session.IsRunning() && !IsCameraMode(s)) {
+        if (s && s->session.IsRunning() && !IsCameraVideoSource(s->settings.videoSourceIndex)) {
             int dx = 0, dy = 0, dw = 0, dh = 0;
             if (MapPointToDevice(s, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), dx, dy, dw, dh)) {
                 s->session.SendKey(AKEYCODE_HOME);
@@ -1824,7 +1735,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
-        if (s && s->session.IsRunning() && !IsCameraMode(s)) {
+        if (s && s->session.IsRunning() && !IsCameraVideoSource(s->settings.videoSourceIndex)) {
             int x = GET_X_LPARAM(lParam);
             int y = GET_Y_LPARAM(lParam);
             int dx = 0, dy = 0, dw = 0, dh = 0;
@@ -1847,7 +1758,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
         int y = GET_Y_LPARAM(lParam);
         POINT pt = { x, y };
         if (s->session.IsRunning() && !s->isImmersive &&
-            IsCameraMode(s) &&
+            IsCameraVideoSource(s->settings.videoSourceIndex) &&
             PtInRect(&s->rcZoomSlider, pt)) {
             s->isZoomDragging = true;
             SetCapture(hwnd);
@@ -1896,7 +1807,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_MOUSEWHEEL: {
-        if (s && s->session.IsRunning() && !IsCameraMode(s)) {
+        if (s && s->session.IsRunning() && !IsCameraVideoSource(s->settings.videoSourceIndex)) {
             POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
             ScreenToClient(hwnd, &pt);
             int dx = 0, dy = 0, dw = 0, dh = 0;
@@ -1930,7 +1841,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
-        if (s && s->session.IsRunning() && !IsCameraMode(s)) {
+        if (s && s->session.IsRunning() && !IsCameraVideoSource(s->settings.videoSourceIndex)) {
             bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             bool alt  = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
@@ -1996,7 +1907,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     }
 
     case WM_CHAR: {
-        if (s && s->session.IsRunning() && !IsCameraMode(s)) {
+        if (s && s->session.IsRunning() && !IsCameraVideoSource(s->settings.videoSourceIndex)) {
             wchar_t ch = static_cast<wchar_t>(wParam);
             if (ch >= 32 && ch != 127) {
                 s->session.SendText(std::wstring(1, ch));
@@ -2035,13 +1946,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_REFRESH_DEVS);
         if (s) {
-            s->miracastReceiver.Stop();
             s->session.Stop();
-            std::wstring adbError;
-            if (!s->adb.StopServer(adbError)) {
-                std::wstring message = L"Android Display failed to stop the ADB server: " + adbError + L"\n";
-                OutputDebugStringW(message.c_str());
-            }
             s->renderStop.store(true);
             if (s->hFrameEvent) SetEvent(s->hFrameEvent);
             if (s->renderThread.joinable()) s->renderThread.join();

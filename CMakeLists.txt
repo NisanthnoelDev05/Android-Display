@@ -8,7 +8,6 @@ add_executable(AndroidDisplay WIN32
     src/Theme.cpp
     src/AdbClient.cpp
     src/MediaPipeline.cpp
-    src/MiracastReceiver.cpp
     src/QrCode.cpp
     src/Dialogs.cpp
     src/main.cpp
@@ -36,5 +35,4 @@ target_link_libraries(AndroidDisplay PRIVATE
     winmm
     ole32
     shell32
-    windowsapp
 )
